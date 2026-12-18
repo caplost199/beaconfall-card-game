@@ -1,0 +1,928 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Beaconfall — Keeper vs the Gale</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🗼</text></svg>">
+<style>
+  html,body{margin:0;padding:0;background:#060b18;height:100%;overflow:hidden}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+    background:radial-gradient(1200px 700px at 50% 30%,#10203f 0%,#060b18 70%)}
+  canvas{width:min(100vw,177.78vh);height:min(56.25vw,100vh);display:block;
+    box-shadow:0 24px 80px rgba(0,0,0,.65);border-radius:10px;cursor:pointer}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="1280" height="720" tabindex="0"
+  aria-label="Beaconfall, a lighthouse card battler. Keys 1 to 7 play a card, Space ends the turn, H shows help, N mutes."></canvas></div>
+<div id="live" aria-live="polite" style="position:absolute;left:-9999px"></div>
+<script>
+'use strict';
+/* ================================================================
+   BEACONFALL — Keeper vs the Gale
+   An original roguelike card battler. You are the last keeper of a
+   storm-lashed lighthouse. Six storm-spirits come for the lamp;
+   your deck is oil, glass, brass and weather. Keep the light lit.
+
+   Mechanics: energy + hand of cards, readable enemy intent, four
+   suits (Ember / Tide / Gale / Brass) with same-suit Resonance,
+   a combo chain that empowers every third card, status effects
+   (Burn, Soaked, Exposed, Weak, Block, Regen, Shards), 1-of-3
+   card drafts and relic picks between battles, a boss finale,
+   deterministic seeds (?seed=N), synthesised Web Audio, no network.
+   Controls: click / 1-7 / arrows+Enter play a card, Space or E ends
+   the turn, H help, P pause, N mute, R new run.
+   ================================================================ */
+const cv=document.getElementById('cv'),ctx=cv.getContext('2d');
+const W=1280,H=720;
+const params=new URLSearchParams(location.search);
+const SEED0=(parseInt(params.get('seed')||'20261218',10)||20261218)>>>0;
+const SHOT=params.get('shot')||'';
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);
+  t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+let rng=mulberry32(SEED0);
+const ri=(a,b)=>a+Math.floor(rng()*(b-a+1));
+const pick=arr=>arr[Math.floor(rng()*arr.length)];
+function shuffle(a){for(let i=a.length-1;i>0;i--){const j=Math.floor(rng()*(i+1));[a[i],a[j]]=[a[j],a[i]]}return a}
+const clamp=(v,a,b)=>v<a?a:v>b?b:v, lerp=(a,b,t)=>a+(b-a)*t;
+const TAU=Math.PI*2;
+
+/* ---------------- card catalog: 32 unique cards, 4 suits ----------------
+   Fields: dmg/hits, block, draw, energy, heal, burn, soak, expose,
+   weaken (enemy Weak), strength (Kindling, +dmg per attack), regen,
+   shards (thorns), selfDmg, exhaust, bonusBurn/bonusSoak extra dmg,
+   consumeSoak (lightning: +dmg per Soaked, clears it), allSuits.   */
+const SUITS={
+  ember:{name:'EMBER', col:'#ff7a2f', dark:'#8a2c07', glow:'rgba(255,122,47,.55)', glyph:'flame'},
+  tide :{name:'TIDE',  col:'#2fd4ff', dark:'#075a7a', glow:'rgba(47,212,255,.5)',  glyph:'wave'},
+  gale :{name:'GALE',  col:'#b6ff4d', dark:'#3d6b07', glow:'rgba(182,255,77,.45)', glyph:'swirl'},
+  brass:{name:'BRASS', col:'#ffd23f', dark:'#7a5a07', glow:'rgba(255,210,63,.5)',  glyph:'gear'},
+};
+const CARDS=[
+ // EMBER — burn, raw damage, risk
+ {id:'oil',    name:'Lamp Oil',        suit:'ember',cost:1,rar:'common',  dmg:7, burn:2, text:'Deal 7. Apply 2 Burn.'},
+ {id:'flare',  name:'Signal Flare',    suit:'ember',cost:1,rar:'common',  dmg:5, expose:1,text:'Deal 5. Apply 1 Exposed.'},
+ {id:'wick',   name:'Trim the Wick',   suit:'ember',cost:0,rar:'common',  strength:1, text:'Gain 1 Kindling (+1 damage on every attack).'},
+ {id:'ember2', name:'Ember Volley',    suit:'ember',cost:2,rar:'common',  dmg:4,hits:3,text:'Deal 4 damage 3 times.'},
+ {id:'pyre',   name:'Signal Pyre',     suit:'ember',cost:2,rar:'uncommon',burn:6, text:'Apply 6 Burn. Burn ticks at the start of its turn.'},
+ {id:'backdraft',name:'Backdraft',     suit:'ember',cost:2,rar:'uncommon',dmg:9,bonusBurn:2,text:'Deal 9. +2 for each Burn on the enemy.'},
+ {id:'wildfire',name:'Wildfire Lens',  suit:'ember',cost:3,rar:'rare',    dmg:16,burn:4,exhaust:1,text:'Deal 16. Apply 4 Burn. Exhaust.'},
+ {id:'sacrifice',name:'Burn the Logbook',suit:'ember',cost:0,rar:'uncommon',selfDmg:3,energy:2,draw:1,text:'Lose 3 HP. Gain 2 Energy. Draw 1.'},
+ // TIDE — block, draw, soak setup
+ {id:'bucket', name:'Bucket Brigade',  suit:'tide', cost:1,rar:'common',  block:9, text:'Gain 9 Block.'},
+ {id:'douse',  name:'Douse',           suit:'tide', cost:1,rar:'common',  dmg:4,soak:3,text:'Deal 4. Apply 3 Soaked.'},
+ {id:'tidechart',name:'Tide Chart',    suit:'tide', cost:1,rar:'common',  draw:2, text:'Draw 2 cards.'},
+ {id:'seawall',name:'Seawall',         suit:'tide', cost:2,rar:'common',  block:16,text:'Gain 16 Block.'},
+ {id:'undertow',name:'Undertow',       suit:'tide', cost:1,rar:'uncommon',dmg:6,weaken:2,text:'Deal 6. Apply 2 Weak (it deals 25% less).'},
+ {id:'spring', name:'Cistern Spring',  suit:'tide', cost:1,rar:'uncommon',heal:6,block:5,text:'Heal 6. Gain 5 Block.'},
+ {id:'maels',  name:'Maelstrom',       suit:'tide', cost:2,rar:'rare',    dmg:8,soak:4,draw:1,text:'Deal 8. Apply 4 Soaked. Draw 1.'},
+ {id:'mirror', name:'Still Water',     suit:'tide', cost:2,rar:'uncommon',blockPerHand:3,text:'Gain 3 Block for each card in your hand.'},
+ // GALE — energy, multi-hit, lightning payoff
+ {id:'gust',   name:'Gust Cut',        suit:'gale', cost:1,rar:'common',  dmg:6,energy:1,text:'Deal 6. Gain 1 Energy.'},
+ {id:'kite',   name:'Storm Kite',      suit:'gale', cost:0,rar:'common',  dmg:3,draw:1,text:'Deal 3. Draw 1.'},
+ {id:'squall', name:'Squall Blades',   suit:'gale', cost:2,rar:'common',  dmg:3,hits:4,text:'Deal 3 damage 4 times.'},
+ {id:'rod',    name:'Lightning Rod',   suit:'gale', cost:1,rar:'uncommon',dmg:5,consumeSoak:3,text:'Deal 5, +3 per Soaked on the enemy. Clears Soaked.'},
+ {id:'tailwind',name:'Tailwind',       suit:'gale', cost:1,rar:'uncommon',energy:2,draw:1,exhaust:1,text:'Gain 2 Energy. Draw 1. Exhaust.'},
+ {id:'cyclone',name:'Cyclone Bell',    suit:'gale', cost:3,rar:'rare',    dmg:7,hits:3,soak:2,text:'Deal 7 damage 3 times. Apply 2 Soaked.'},
+ {id:'eye',    name:'Eye of the Storm',suit:'gale', cost:2,rar:'uncommon',block:8,energy:1,draw:1,text:'Gain 8 Block and 1 Energy. Draw 1.'},
+ {id:'shriek', name:'Gale Shriek',     suit:'gale', cost:1,rar:'uncommon',dmg:4,weaken:1,expose:1,text:'Deal 4. Apply 1 Weak and 1 Exposed.'},
+ // BRASS — relic-like powers, shards, sustain
+ {id:'lens',   name:'Fresnel Lens',    suit:'brass',cost:2,rar:'uncommon',strength:2,exhaust:1,text:'Gain 2 Kindling. Exhaust.'},
+ {id:'shards', name:'Broken Glass',    suit:'brass',cost:1,rar:'common',  shards:3,text:'Gain 3 Shards: attackers take 3 back.'},
+ {id:'counter',name:'Counterweight',   suit:'brass',cost:1,rar:'common',  block:7,dmg:5,text:'Gain 7 Block. Deal 5.'},
+ {id:'clockwork',name:'Clockwork Keeper',suit:'brass',cost:2,rar:'rare',  regen:3,exhaust:1,text:'Gain 3 Regen (heal 3 each turn). Exhaust.'},
+ {id:'anchor', name:'Drop Anchor',     suit:'brass',cost:2,rar:'uncommon',dmg:12,weaken:1,text:'Deal 12. Apply 1 Weak.'},
+ {id:'polish', name:'Polish the Brass',suit:'brass',cost:0,rar:'common',  block:4,draw:1,text:'Gain 4 Block. Draw 1.'},
+ {id:'siren',  name:'Fog Siren',       suit:'brass',cost:2,rar:'uncommon',dmg:8,expose:2,text:'Deal 8. Apply 2 Exposed (+50% damage taken).'},
+ {id:'heart',  name:'Heart of the Lamp',suit:'brass',cost:3,rar:'rare',   dmg:10,heal:8,block:8,text:'Deal 10. Heal 8. Gain 8 Block.'},
+];
+const CARD_BY_ID=Object.fromEntries(CARDS.map(c=>[c.id,c]));
+const STARTER=['oil','oil','flare','wick','bucket','bucket','douse','tidechart',
+  'gust','kite','counter','polish','ember2','seawall','shards','squall'];
+
+/* ---------------- relics ---------------- */
+const RELICS=[
+ {id:'kettle', name:'Copper Kettle',   glyph:'gear', text:'Heal 4 HP after every battle.'},
+ {id:'prism',  name:'Spare Prism',     glyph:'flame',text:'Start each battle with 1 Kindling.'},
+ {id:'sails',  name:'Patchwork Sails', glyph:'swirl',text:'+1 Energy on the first turn of each battle.'},
+ {id:'boots',  name:'Iron Boots',      glyph:'gear', text:'Start each battle with 8 Block.'},
+ {id:'matches',name:'Waterproof Matches',glyph:'flame',text:'Your Burn ticks for +2.'},
+ {id:'charts', name:'Waterlogged Charts',glyph:'wave',text:'Draw 1 extra card each turn.'},
+ {id:'bell',   name:'Harbour Bell',    glyph:'gear', text:'Every 3rd card each turn refunds 1 Energy.'},
+ {id:'heart2', name:'Second Heart',    glyph:'wave', text:'+14 Max HP, and heal 14 now.'},
+];
+
+/* ---------------- enemies: 5 storm-spirits + boss ----------------
+   moves: {kind:'atk'|'multi'|'block'|'buff'|'debuff'|'charge', n, label} */
+const ENEMIES=[
+ {name:'Pale Gull-Wraith', sub:'it screams in gull', hp:36, art:'gull', hue:'#cfe8ff',
+  moves:[{k:'atk',n:7,w:3},{k:'atk',n:10,w:2},{k:'block',n:8,w:1},{k:'debuff',n:1,w:1}]},
+ {name:'Brine Serpent', sub:'the harbour, standing up', hp:48, art:'serpent', hue:'#37e0c8',
+  moves:[{k:'atk',n:9,w:3},{k:'multi',n:4,h:2,w:2},{k:'block',n:10,w:1},{k:'buff',n:2,w:1}]},
+ {name:'The Drowned Choir', sub:'they sing the tide in', hp:58, art:'choir', hue:'#9d8cff',
+  moves:[{k:'atk',n:11,w:3},{k:'debuff',n:1,w:2},{k:'multi',n:4,h:3,w:2},{k:'block',n:12,w:1}]},
+ {name:'Cinder Squall', sub:'a fire that learned weather', hp:70, art:'squall', hue:'#ff9a3d',
+  moves:[{k:'atk',n:13,w:3},{k:'charge',n:22,w:1},{k:'buff',n:2,w:1},{k:'multi',n:5,h:2,w:2}]},
+ {name:'Admiral of Wrecks', sub:'he collects lighthouses', hp:84, art:'admiral', hue:'#ffd23f',
+  moves:[{k:'atk',n:14,w:3},{k:'block',n:16,w:2},{k:'buff',n:3,w:1},{k:'multi',n:6,h:2,w:2}]},
+ {name:'THE HOLLOW GALE', sub:'mother of storms, eater of lamps', hp:138, art:'gale', hue:'#ff4d6d', boss:true,
+  moves:[{k:'atk',n:16,w:3},{k:'multi',n:6,h:3,w:2},{k:'charge',n:30,w:1},{k:'buff',n:3,w:1},{k:'debuff',n:2,w:1}]},
+];
+
+/* ---------------- audio: all synthesised ---------------- */
+let AC=null, muted=false;
+function audio(){ if(!AC){ try{AC=new (window.AudioContext||window.webkitAudioContext)()}catch(e){} }
+  if(AC&&AC.state==='suspended')AC.resume(); return AC; }
+function tone(f0,f1,dur,type,vol,when){ if(muted||!audio())return; const t=AC.currentTime+(when||0);
+  const o=AC.createOscillator(),g=AC.createGain(); o.type=type||'sine';
+  o.frequency.setValueAtTime(f0,t); o.frequency.exponentialRampToValueAtTime(Math.max(30,f1),t+dur);
+  g.gain.setValueAtTime(vol||.12,t); g.gain.exponentialRampToValueAtTime(.0001,t+dur);
+  o.connect(g).connect(AC.destination); o.start(t); o.stop(t+dur+.02); }
+function noise(dur,vol,freq,when){ if(muted||!audio())return; const t=AC.currentTime+(when||0);
+  const len=Math.max(1,AC.sampleRate*dur|0),buf=AC.createBuffer(1,len,AC.sampleRate),d=buf.getChannelData(0);
+  for(let i=0;i<len;i++)d[i]=(Math.random()*2-1)*(1-i/len);
+  const s=AC.createBufferSource(); s.buffer=buf; const f=AC.createBiquadFilter();
+  f.type='bandpass'; f.frequency.value=freq||900; const g=AC.createGain(); g.gain.value=vol||.15;
+  s.connect(f).connect(g).connect(AC.destination); s.start(t); }
+const SFX={
+  play(){noise(.18,.10,1400);tone(520,880,.14,'triangle',.06)},
+  hit(){noise(.16,.22,300);tone(160,55,.22,'square',.10)},
+  big(){noise(.35,.3,200);tone(110,38,.4,'square',.16);tone(880,1320,.3,'triangle',.07,.02)},
+  block(){tone(300,220,.16,'triangle',.12);noise(.1,.08,2400)},
+  burn(){noise(.4,.12,700);tone(220,440,.3,'sawtooth',.04)},
+  zap(){tone(1600,180,.18,'sawtooth',.10);noise(.12,.14,3800)},
+  heal(){tone(523,523,.16,'sine',.09);tone(784,784,.22,'sine',.09,.1)},
+  draw(){noise(.09,.06,2000)},
+  draft(){[523,659,784,1046].forEach((f,i)=>tone(f,f,.2,'triangle',.09,i*.09))},
+  hurt(){tone(220,90,.28,'square',.13);noise(.2,.16,420)},
+  win(){[392,523,659,784,1046,1318].forEach((f,i)=>tone(f,f,.34,'triangle',.11,i*.13))},
+  lose(){[392,330,262,196].forEach((f,i)=>tone(f,f*.94,.4,'triangle',.11,i*.2))},
+  click(){tone(700,900,.07,'triangle',.06)},
+  denied(){tone(180,140,.16,'square',.08)},
+};
+
+/* ---------------- game state ---------------- */
+let G=null;
+function newRun(seed){
+  rng=mulberry32(seed>>>0);
+  G={screen:'title',seed:seed>>>0,runSeed:seed>>>0,battle:0,turn:1,score:0,
+     hp:75,maxHp:75,deck:STARTER.slice(),relics:[],log:[],help:false,paused:false,
+     sel:0,hover:-1,anim:[],floaters:[],parts:[],shake:0,flash:0,time:0,
+     draftChoices:null,relicChoices:null,over:false,stats:{played:0,dealt:0,taken:0,bestCombo:0}};
+  log('The lamp is lit. The storm is coming.');
+}
+function log(s){ G.log.push(s); if(G.log.length>6)G.log.shift();
+  const el=document.getElementById('live'); if(el)el.textContent=s; }
+function hasRelic(id){return G.relics.includes(id)}
+
+function startBattle(idx){
+  const e=ENEMIES[idx];
+  G.battle=idx; G.screen='battle'; G.turn=1; G.over=false;
+  G.enemy={def:e,name:e.name,hp:e.hp,maxHp:e.hp,block:0,burn:0,soak:0,expose:0,weak:0,
+           strength:0,intent:null,charging:false,hitT:0,dead:false};
+  G.energy=3+(hasRelic('sails')?1:0); G.maxEnergy=3;
+  G.block=hasRelic('boots')?8:0; G.kindling=hasRelic('prism')?1:0;
+  G.regen=0; G.shards=0; G.combo=0; G.suitsThisTurn={}; G.playedThisTurn=0;
+  G.drawPile=shuffle(G.deck.slice()); G.discard=[]; G.exhaustPile=[]; G.hand=[];
+  drawCards(5+(hasRelic('charts')?1:0));
+  rollIntent();
+  log(e.name+' rises from the sea! ('+(idx+1)+' of '+ENEMIES.length+')');
+}
+function drawCards(n){
+  for(let i=0;i<n;i++){
+    if(G.hand.length>=8){log('Hand full!');break}
+    if(!G.drawPile.length){ if(!G.discard.length)break;
+      G.drawPile=shuffle(G.discard); G.discard=[]; log('Discard reshuffled into the deck.'); }
+    G.hand.push(G.drawPile.pop()); SFX.draw();
+  }
+}
+function rollIntent(){
+  const e=G.enemy; if(e.charging){e.intent={k:'chargeHit',n:e.chargeN};return}
+  const bag=[]; e.def.moves.forEach(m=>{for(let i=0;i<(m.w||1);i++)bag.push(m)});
+  e.intent=pick(bag);
+}
+function intentText(it){
+  if(!it)return'';
+  const bonus=G.enemy.strength;
+  switch(it.k){
+    case 'atk': return 'Attacks for '+(it.n+bonus);
+    case 'multi': return 'Attacks '+(it.n+bonus)+' × '+it.h+' hits';
+    case 'block': return 'Gains '+it.n+' Block';
+    case 'buff': return 'Gains +'+it.n+' Strength';
+    case 'debuff': return 'Weakens you ('+it.n+')';
+    case 'charge': return 'CHARGING a huge strike…';
+    case 'chargeHit': return 'UNLEASHES '+it.n+' damage!';
+  } return '';
+}
+
+/* damage to enemy, returns dealt */
+function hurtEnemy(amount,src){
+  const e=G.enemy; if(e.dead)return 0;
+  if(e.expose>0)amount=Math.round(amount*1.5);
+  const blocked=Math.min(e.block,amount); e.block-=blocked; amount-=blocked;
+  e.hp-=amount; e.hitT=1; G.stats.dealt+=amount;
+  floater(880+ri(-40,40),250,'-'+amount, amount>=15?'#ffd23f':'#ffffff', amount>=15?54:38);
+  burst(880,300,amount>=15?26:14,src||'#ffb03a');
+  if(blocked>0)floater(880,205,'blocked '+blocked,'#9fd8ff',22);
+  G.shake=Math.max(G.shake,amount>=15?14:7);
+  if(amount>=15)SFX.big(); else SFX.hit();
+  if(e.hp<=0){e.hp=0;e.dead=true;onEnemyDeath();}
+  return amount;
+}
+function hurtPlayer(amount,src){
+  if(G.over)return;
+  const blocked=Math.min(G.block,amount); G.block-=blocked; amount-=blocked;
+  if(blocked>0){floater(240,300,'blocked '+blocked,'#9fd8ff',24);SFX.block();}
+  if(amount>0){ G.hp-=amount; G.stats.taken+=amount; G.flash=1; G.shake=Math.max(G.shake,10);
+    floater(240,250,'-'+amount,'#ff5d5d',42); burst(240,320,16,'#ff5d5d'); SFX.hurt(); }
+  if(G.hp<=0){G.hp=0;gameOver(false);}
+}
+function healPlayer(n){ const real=Math.min(G.maxHp-G.hp,n); G.hp+=real;
+  if(real>0){floater(240,240,'+'+real+' HP','#7dff8a',30);SFX.heal();} }
+
+function playCard(handIdx){
+  if(G.screen!=='battle'||G.over||G.animBusy||(G.enemy&&G.enemy.dead))return;
+  const id=G.hand[handIdx]; if(!id)return;
+  const c=CARD_BY_ID[id];
+  if(c.cost>G.energy){SFX.denied();log('Not enough Energy for '+c.name+'.');return}
+  G.hand.splice(handIdx,1); G.energy-=c.cost; G.stats.played++; G.playedThisTurn++;
+  // Resonance: 2nd+ card of same suit this turn
+  const sameSuit=(G.suitsThisTurn[c.suit]||0)>0;
+  G.suitsThisTurn[c.suit]=(G.suitsThisTurn[c.suit]||0)+1;
+  // Combo: every 3rd card in the chain is Empowered (+50% damage/block)
+  G.combo++; G.stats.bestCombo=Math.max(G.stats.bestCombo,G.combo);
+  const empowered=(G.combo%3===0);
+  if(hasRelic('bell')&&G.playedThisTurn%3===0){G.energy+=1;log('Harbour Bell refunds 1 Energy.');}
+  SFX.play();
+  G.anim.push({kind:'card',card:c,t:0,dur:.85,empowered,sameSuit});
+  G.animBusy=true;
+  setTimeout(()=>{ resolveCard(c,empowered,sameSuit); G.animBusy=false; },SHOT?0:330);
+  if(c.exhaust)G.exhaustPile.push(id); else G.discard.push(id);
+  G.score+=10+(empowered?15:0)+(sameSuit?10:0);
+}
+function resolveCard(c,empowered,sameSuit){
+  const e=G.enemy, mult=empowered?1.5:1;
+  let notes=[];
+  if(sameSuit){ // resonance bonus by suit
+    if(c.suit==='ember'){e.burn+=1;notes.push('Resonance: +1 Burn')}
+    if(c.suit==='tide'){G.block+=3;notes.push('Resonance: +3 Block')}
+    if(c.suit==='gale'){drawCards(1);notes.push('Resonance: draw 1')}
+    if(c.suit==='brass'){healPlayer(2);notes.push('Resonance: heal 2')}
+  }
+  if(c.selfDmg){G.hp-=c.selfDmg;floater(240,260,'-'+c.selfDmg,'#ff5d5d',30);
+    if(G.hp<=0){G.hp=0;gameOver(false);return}}
+  if(c.dmg){
+    let per=c.dmg+G.kindling;
+    if(c.bonusBurn)per+=c.bonusBurn*e.burn;
+    if(c.consumeSoak){per+=c.consumeSoak*e.soak; if(e.soak>0){SFX.zap();notes.push('Lightning! Soaked consumed')} e.soak=0;}
+    per=Math.round(per*mult);
+    const hits=c.hits||1;
+    for(let i=0;i<hits;i++){ if(e.dead)break;
+      setTimeout(()=>{if(!e.dead)hurtEnemy(per,c.suit==='gale'?'#b6ff4d':'#ffb03a')},SHOT?0:i*190); }
+  }
+  if(c.block){const b=Math.round(c.block*mult);G.block+=b;floater(240,300,'+'+b+' Block','#9fd8ff',28);SFX.block();}
+  if(c.blockPerHand){const b=c.blockPerHand*G.hand.length;G.block+=b;floater(240,300,'+'+b+' Block','#9fd8ff',28);SFX.block();}
+  if(c.burn){e.burn+=c.burn;floater(880,190,'🔥 Burn '+e.burn,'#ff9a3d',26);SFX.burn();}
+  if(c.soak){e.soak+=c.soak;floater(880,190,'💧 Soaked '+e.soak,'#2fd4ff',26);}
+  if(c.expose){e.expose+=c.expose;floater(880,190,'◎ Exposed '+e.expose,'#ffd23f',26);}
+  if(c.weaken){e.weak+=c.weaken;floater(880,190,'▼ Weak '+e.weak,'#c9a7ff',26);}
+  if(c.strength){G.kindling+=c.strength;floater(240,300,'✦ Kindling '+G.kindling,'#ffb03a',28);}
+  if(c.regen){G.regen+=c.regen;floater(240,300,'✚ Regen '+G.regen,'#7dff8a',28);}
+  if(c.shards){G.shards+=c.shards;floater(240,300,'◇ Shards '+G.shards,'#ffd23f',28);}
+  if(c.heal)healPlayer(c.heal);
+  if(c.energy){G.energy+=c.energy;floater(150,560,'+'+c.energy+' Energy','#ffe95d',28);}
+  if(c.draw)drawCards(c.draw);
+  log((empowered?'★ EMPOWERED ':'')+c.name+'!'+(notes.length?' '+notes.join(' · '):''));
+  checkBattleEnd();
+}
+function endTurn(){
+  if(G.screen!=='battle'||G.over||G.animBusy)return;
+  if(G.enemy&&G.enemy.dead){checkBattleEnd(true);return}
+  SFX.click();
+  // discard hand
+  G.discard.push(...G.hand); G.hand=[];
+  const e=G.enemy;
+  // burn ticks at start of enemy turn
+  if(e.burn>0&&!e.dead){ const tick=e.burn+(hasRelic('matches')?2:0);
+    log(e.name+' burns for '+tick+'.'); SFX.burn();
+    e.hp-=tick; G.stats.dealt+=tick; floater(880,230,'🔥 -'+tick,'#ff9a3d',40);
+    burst(880,300,20,'#ff7a2f'); e.burn=Math.max(0,e.burn-1);
+    if(e.hp<=0){e.hp=0;e.dead=true;onEnemyDeath();return} }
+  // enemy acts on its intent
+  const it=e.intent; let dmgMult=e.weak>0?0.75:1;
+  const strike=n=>{ let d=Math.round((n+e.strength)*dmgMult);
+    hurtPlayer(d); if(G.shards>0&&!e.dead){log('Shards bite back for '+G.shards+'.');hurtEnemy(G.shards,'#ffd23f');} };
+  if(it){
+    if(it.k==='atk'){log(e.name+' attacks!');strike(it.n);}
+    else if(it.k==='multi'){log(e.name+' strikes '+it.h+' times!');for(let i=0;i<it.h;i++){if(G.over||e.dead)break;strike(it.n);}}
+    else if(it.k==='block'){e.block+=it.n;log(e.name+' braces (+'+it.n+' Block).');floater(880,200,'+'+it.n+' Block','#9fd8ff',26);}
+    else if(it.k==='buff'){e.strength+=it.n;log(e.name+' grows stronger (+'+it.n+').');floater(880,200,'▲ Strength +'+it.n,'#ff5d5d',26);}
+    else if(it.k==='debuff'){G.weakTurns=(G.weakTurns||0)+it.n;log('Your light dims: Weak '+it.n+' (draw -1 next turn).');}
+    else if(it.k==='charge'){e.charging=true;e.chargeN=it.n;log(e.name+' is CHARGING — brace or finish it!');SFX.burn();}
+    else if(it.k==='chargeHit'){e.charging=false;log(e.name+' UNLEASHES the storm!');strike(it.n);}
+  }
+  if(G.over||e.dead)return;
+  // status decay
+  if(e.expose>0)e.expose--; if(e.weak>0)e.weak--; if(e.soak>0)e.soak--;
+  // new player turn
+  G.turn++; G.block=0; G.energy=G.maxEnergy; G.combo=0; G.suitsThisTurn={}; G.playedThisTurn=0;
+  if(G.regen>0)healPlayer(G.regen);
+  let drawN=5+(hasRelic('charts')?1:0);
+  if(G.weakTurns>0){drawN=Math.max(3,drawN-1);G.weakTurns--;}
+  drawCards(drawN);
+  rollIntent();
+  log('— Turn '+G.turn+' · '+e.name+' intends: '+intentText(e.intent));
+}
+function onEnemyDeath(){
+  if(G.over)return;
+  G.score+=200+G.battle*100; burst(880,300,60,'#ffd23f'); SFX.big();
+  log(G.enemy.name+' dissolves into sea-spray!');
+  setTimeout(()=>checkBattleEnd(true),SHOT?0:650);
+}
+function checkBattleEnd(force){
+  if(!G.enemy||!G.enemy.dead||G.over)return;
+  if(G.battle>=ENEMIES.length-1){gameOver(true);return}
+  if(hasRelic('kettle'))healPlayer(4);
+  // draft: 1 of 3 cards (rarity-weighted), sometimes a relic pick instead
+  const pool=CARDS.filter(c=>c.rar!=='rare'||rng()<.55);
+  G.draftChoices=shuffle(pool.slice()).slice(0,3).map(c=>c.id);
+  const unowned=RELICS.filter(r=>!G.relics.includes(r.id));
+  G.relicChoices=(G.battle%2===1&&unowned.length>=2)?shuffle(unowned.slice()).slice(0,2).map(r=>r.id):null;
+  G.screen='draft'; SFX.draft();
+}
+function chooseDraft(i){
+  if(G.screen!=='draft')return;
+  if(i===3){healPlayer(14);log('You rest by the lamp. +14 HP.');}
+  else{const id=G.draftChoices[i];G.deck.push(id);log(CARD_BY_ID[id].name+' joins your deck.');}
+  SFX.draft();
+  if(G.relicChoices){G.screen='relic';}
+  else startBattle(G.battle+1);
+}
+function chooseRelic(i){
+  const r=RELICS.find(x=>x.id===G.relicChoices[i]); if(!r)return;
+  G.relics.push(r.id); log('Relic claimed: '+r.name+'.');
+  if(r.id==='heart2'){G.maxHp+=14;healPlayer(14);}
+  SFX.draft(); G.relicChoices=null; startBattle(G.battle+1);
+}
+function gameOver(won){
+  G.over=true; G.won=won; G.screen=won?'win':'loss';
+  G.score+=won?1000+G.hp*10:0;
+  if(won)SFX.win(); else SFX.lose();
+  try{const best=+localStorage.getItem('beaconfall-best')||0;
+    if(G.score>best)localStorage.setItem('beaconfall-best',String(G.score));}catch(e){}
+}
+
+/* ---------------- fx ---------------- */
+function floater(x,y,text,col,size){G.floaters.push({x,y,text,col,size:size||30,t:0,dur:1.25});}
+function burst(x,y,n,col){for(let i=0;i<n;i++){const a=rng()*TAU,sp=40+rng()*260;
+  G.parts.push({x,y,vx:Math.cos(a)*sp,vy:Math.sin(a)*sp-70,t:0,dur:.5+rng()*.7,col,r:2+rng()*4});}}
+function rr(x,y,w,h,r){ctx.beginPath();ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);
+  ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();}
+function txt(s,x,y,size,col,align,weight){ctx.font=(weight||'700')+' '+size+'px "Segoe UI",system-ui,sans-serif';
+  ctx.textAlign=align||'center';ctx.textBaseline='middle';ctx.fillStyle=col;ctx.fillText(s,x,y);}
+function wrapText(s,x,y,maxW,size,col,lh,align){ctx.font='600 '+size+'px "Segoe UI",system-ui,sans-serif';
+  const words=s.split(' ');let line='',yy=y;
+  for(const wd of words){const test=line?line+' '+wd:wd;
+    if(ctx.measureText(test).width>maxW&&line){txt(line,x,yy,size,col,align||'center','600');line=wd;yy+=lh;}
+    else line=test;}
+  if(line)txt(line,x,yy,size,col,align||'center','600'); return yy;}
+
+/* suit glyphs, drawn (no emoji dependence for card faces) */
+function glyph(kind,x,y,s,col){
+  ctx.save();ctx.translate(x,y);ctx.scale(s/24,s/24);ctx.fillStyle=col;ctx.strokeStyle=col;
+  if(kind==='flame'){ctx.beginPath();ctx.moveTo(0,-14);ctx.bezierCurveTo(8,-4,11,2,8,9);
+    ctx.bezierCurveTo(5,15,-5,15,-8,9);ctx.bezierCurveTo(-11,2,-6,-5,0,-14);ctx.fill();
+    ctx.fillStyle='rgba(255,240,180,.9)';ctx.beginPath();ctx.ellipse(0,7,3.4,5.4,0,0,TAU);ctx.fill();}
+  else if(kind==='wave'){ctx.lineWidth=4;ctx.lineCap='round';
+    for(const dy of[-7,1,9]){ctx.beginPath();ctx.moveTo(-13,dy);
+      ctx.bezierCurveTo(-6,dy-7,0,dy+6,6,dy);ctx.bezierCurveTo(9,dy-3,12,dy-2,13,dy);ctx.stroke();}}
+  else if(kind==='swirl'){ctx.lineWidth=4;ctx.lineCap='round';ctx.beginPath();
+    for(let a=0;a<TAU*1.7;a+=.25){const r=2+a*1.55,px=Math.cos(a)*r,py=Math.sin(a)*r*.8;
+      a===0?ctx.moveTo(px,py):ctx.lineTo(px,py);}ctx.stroke();}
+  else{ // gear
+    for(let i=0;i<8;i++){ctx.save();ctx.rotate(i*TAU/8);ctx.fillRect(-2.6,-14,5.2,7);ctx.restore();}
+    ctx.beginPath();ctx.arc(0,0,9,0,TAU);ctx.fill();
+    ctx.globalCompositeOperation='destination-out';
+    ctx.beginPath();ctx.arc(0,0,4,0,TAU);ctx.fill();ctx.globalCompositeOperation='source-over';}
+  ctx.restore();
+}
+
+/* ---------------- scenery ---------------- */
+function drawScene(t,calm){
+  const sky=ctx.createLinearGradient(0,0,0,H);
+  sky.addColorStop(0,'#0a1430');sky.addColorStop(.45,'#14305e');sky.addColorStop(.72,'#1d4a6e');sky.addColorStop(1,'#0a2438');
+  ctx.fillStyle=sky;ctx.fillRect(0,0,W,H);
+  // moon + storm clouds
+  ctx.fillStyle='#f4ecd2';ctx.beginPath();ctx.arc(1120,86,34,0,TAU);ctx.fill();
+  ctx.fillStyle='rgba(244,236,210,.18)';ctx.beginPath();ctx.arc(1120,86,58,0,TAU);ctx.fill();
+  ctx.fillStyle='rgba(16,26,52,.85)';
+  for(let i=0;i<7;i++){const cx=((i*230+t*(calm?4:14))%(W+320))-160,cy=44+((i*37)%70);
+    ctx.beginPath();ctx.ellipse(cx,cy,150,30,0,0,TAU);ctx.ellipse(cx+80,cy+14,110,24,0,0,TAU);ctx.fill();}
+  // sea
+  const sea=ctx.createLinearGradient(0,470,0,H);
+  sea.addColorStop(0,'#14506e');sea.addColorStop(1,'#07263c');
+  ctx.fillStyle=sea;ctx.fillRect(0,470,W,H-470);
+  ctx.strokeStyle='rgba(160,225,255,.35)';ctx.lineWidth=2;
+  for(let r=0;r<6;r++){ctx.beginPath();
+    for(let x=0;x<=W;x+=16){const y=492+r*38+Math.sin(x*.02+t*2.2+r*1.7)*5;
+      x===0?ctx.moveTo(x,y):ctx.lineTo(x,y);}ctx.stroke();}
+  // rain (not calm)
+  if(!calm){ctx.strokeStyle='rgba(170,210,255,.28)';ctx.lineWidth=1.4;ctx.beginPath();
+    for(let i=0;i<90;i++){const x=(i*149+t*620)%W,y=(i*97+t*900)%560;
+      ctx.moveTo(x,y);ctx.lineTo(x-7,y+22);}ctx.stroke();}
+  drawLighthouse(t);
+}
+function drawLighthouse(t){
+  const x=150,base=560;
+  // rock
+  ctx.fillStyle='#1b2438';ctx.beginPath();ctx.moveTo(20,base+70);ctx.lineTo(70,base-6);
+  ctx.lineTo(230,base-6);ctx.lineTo(290,base+70);ctx.closePath();ctx.fill();
+  ctx.fillStyle='rgba(255,255,255,.10)';ctx.beginPath();ctx.moveTo(70,base-6);
+  ctx.lineTo(150,base-6);ctx.lineTo(120,base+70);ctx.lineTo(20,base+70);ctx.closePath();ctx.fill();
+  // tower stripes
+  for(let i=0;i<5;i++){const y0=base-6-i*52,w0=64-i*5,w1=64-(i+1)*5;
+    ctx.fillStyle=i%2?'#e8e2d2':'#c63b3b';ctx.beginPath();
+    ctx.moveTo(x-w0/2,y0);ctx.lineTo(x+w0/2,y0);ctx.lineTo(x+w1/2,y0-52);ctx.lineTo(x-w1/2,y0-52);
+    ctx.closePath();ctx.fill();}
+  // lamp room + rotating beam
+  const ly=base-6-5*52-16;
+  ctx.fillStyle='#232c44';ctx.fillRect(x-24,ly-6,48,34);
+  ctx.fillStyle='#ffd23f';ctx.beginPath();ctx.arc(x,ly+11,13,0,TAU);ctx.fill();
+  ctx.fillStyle='#fff3b0';ctx.beginPath();ctx.arc(x,ly+11,7,0,TAU);ctx.fill();
+  ctx.fillStyle='#141c30';ctx.beginPath();ctx.moveTo(x-30,ly-6);ctx.lineTo(x,ly-34);
+  ctx.lineTo(x+30,ly-6);ctx.closePath();ctx.fill();
+  const ang=Math.sin(t*.55)*.42-.06;
+  const grad=ctx.createLinearGradient(x,ly+11,x+Math.cos(ang)*980,ly+11+Math.sin(ang)*980);
+  grad.addColorStop(0,'rgba(255,220,110,.42)');grad.addColorStop(1,'rgba(255,220,110,0)');
+  ctx.fillStyle=grad;ctx.beginPath();ctx.moveTo(x,ly+11);
+  ctx.lineTo(x+Math.cos(ang-.085)*980,ly+11+Math.sin(ang-.085)*980);
+  ctx.lineTo(x+Math.cos(ang+.085)*980,ly+11+Math.sin(ang+.085)*980);ctx.closePath();ctx.fill();
+  // keeper silhouette in the door
+  ctx.fillStyle='#0c1222';ctx.fillRect(x-11,base-52,22,46);
+  ctx.fillStyle='#ffd9a0';ctx.beginPath();ctx.arc(x,base-42,6,0,TAU);ctx.fill();
+  ctx.fillStyle='#2c3a5e';ctx.fillRect(x-7,base-36,14,30);
+}
+
+/* ---------------- enemy art (procedural storm-spirits) ---------------- */
+function drawEnemy(t){
+  const e=G.enemy;if(!e)return;
+  const bob=Math.sin(t*1.6)*9, hit=e.hitT>0?Math.sin(e.hitT*22)*7*e.hitT:0;
+  const x=888+hit,y=318+bob, s=e.def.boss?1.35:1;
+  ctx.save();ctx.translate(x,y);ctx.scale(s,s);
+  if(e.dead)ctx.globalAlpha=Math.max(0,1-(1-e.hitT));
+  const hue=e.def.hue;
+  // aura
+  const ag=ctx.createRadialGradient(0,0,20,0,0,190);
+  ag.addColorStop(0,hue+'55');ag.addColorStop(1,hue+'00');
+  ctx.fillStyle=ag;ctx.beginPath();ctx.arc(0,0,190,0,TAU);ctx.fill();
+  ctx.lineCap='round';
+  if(e.def.art==='gull'||e.def.art==='squall'||e.def.art==='gale'){
+    // great storm-bird / cyclone body
+    ctx.fillStyle=e.def.art==='squall'?'#5e2c10':e.def.art==='gale'?'#2a1030':'#31456e';
+    for(let i=0;i<5;i++){const yy=-70+i*36,ww=120-i*16+Math.sin(t*3+i)*8;
+      ctx.beginPath();ctx.ellipse(Math.sin(t*2+i*1.3)*10,yy,ww,26,0,0,TAU);ctx.fill();}
+    const flap=Math.sin(t*3.4)*.5;
+    for(const dir of[-1,1]){ctx.save();ctx.translate(dir*70,-46);ctx.rotate(dir*(.5+flap));
+      ctx.fillStyle=e.def.art==='gale'?'#3d1645':'#22355c';
+      ctx.beginPath();ctx.moveTo(0,0);ctx.quadraticCurveTo(dir*120,-70,dir*185,-6);
+      ctx.quadraticCurveTo(dir*110,26,0,30);ctx.closePath();ctx.fill();
+      ctx.strokeStyle=hue;ctx.lineWidth=3;ctx.stroke();ctx.restore();}
+    // head + beak / crown
+    ctx.fillStyle=e.def.art==='squall'?'#7a3c14':'#3d5585';
+    ctx.beginPath();ctx.arc(0,-102,44,0,TAU);ctx.fill();
+    ctx.fillStyle='#ffb03a';ctx.beginPath();ctx.moveTo(-14,-92);ctx.lineTo(-64,-78);
+    ctx.lineTo(-12,-70);ctx.closePath();ctx.fill();
+    if(e.def.boss){ctx.strokeStyle='#ffd23f';ctx.lineWidth=5;
+      for(let i=-2;i<=2;i++){ctx.beginPath();ctx.moveTo(i*18,-138);
+        ctx.lineTo(i*24,-138-34+Math.abs(i)*-7);ctx.stroke();}}
+  } else if(e.def.art==='serpent'){
+    ctx.strokeStyle='#0f5e55';ctx.lineWidth=52;
+    ctx.beginPath();for(let i=0;i<=20;i++){const px=-150+i*15,py=110-Math.sin(i*.55+t*2)*46-i*7;
+      i===0?ctx.moveTo(px,py):ctx.lineTo(px,py);}ctx.stroke();
+    ctx.strokeStyle=hue;ctx.lineWidth=5;ctx.stroke();
+    ctx.fillStyle='#12836f';ctx.beginPath();ctx.ellipse(160,-52,52,38,-.4,0,TAU);ctx.fill();
+    ctx.fillStyle='#e8fff8';for(let i=0;i<5;i++){ctx.beginPath();
+      ctx.moveTo(128+i*15,-26);ctx.lineTo(134+i*15,-6);ctx.lineTo(140+i*15,-26);ctx.fill();}
+    ctx.fillStyle=hue;for(let i=0;i<6;i++){ctx.beginPath();
+      ctx.moveTo(-120+i*44,58-i*14);ctx.lineTo(-104+i*44,18-i*14);ctx.lineTo(-88+i*44,58-i*14);ctx.fill();}
+  } else if(e.def.art==='choir'){
+    for(let i=0;i<5;i++){const gx=-130+i*65,gy=Math.sin(t*2+i*1.4)*12-(i%2)*26;
+      ctx.fillStyle='rgba(120,105,220,.85)';
+      ctx.beginPath();ctx.arc(gx,gy-40,27,Math.PI,0);ctx.lineTo(gx+27,gy+66);
+      for(let wv=0;wv<4;wv++)ctx.lineTo(gx+27-wv*18,gy+52+((wv%2)*16));
+      ctx.lineTo(gx-27,gy+66);ctx.closePath();ctx.fill();
+      ctx.fillStyle='#0c0a24';ctx.beginPath();ctx.ellipse(gx,gy-34,11,15,0,0,TAU);ctx.fill();
+      ctx.fillStyle=hue;ctx.beginPath();ctx.arc(gx-6,gy-44,3,0,TAU);ctx.arc(gx+6,gy-44,3,0,TAU);ctx.fill();}
+  } else { // admiral: wreck-ship captain
+    ctx.fillStyle='#3a2c14';ctx.beginPath();ctx.moveTo(-150,96);ctx.lineTo(150,96);
+    ctx.lineTo(105,150);ctx.lineTo(-105,150);ctx.closePath();ctx.fill();
+    ctx.strokeStyle=hue;ctx.lineWidth=4;ctx.stroke();
+    ctx.strokeStyle='#241a0c';ctx.lineWidth=10;
+    ctx.beginPath();ctx.moveTo(0,96);ctx.lineTo(0,-150);ctx.stroke();
+    ctx.fillStyle='rgba(232,226,210,.92)';
+    ctx.beginPath();ctx.moveTo(4,-146);ctx.quadraticCurveTo(120+Math.sin(t*2.4)*14,-90,6,-30);ctx.closePath();ctx.fill();
+    ctx.beginPath();ctx.moveTo(-4,-120);ctx.quadraticCurveTo(-105,-70,-6,-16);ctx.closePath();ctx.fill();
+    ctx.fillStyle='#c63b3b';ctx.beginPath();ctx.moveTo(0,-150);ctx.lineTo(58,-136);ctx.lineTo(0,-122);ctx.fill();
+    ctx.fillStyle='#f2c894';ctx.beginPath();ctx.arc(0,52,30,0,TAU);ctx.fill(); // captain head
+    ctx.fillStyle='#141c30';ctx.fillRect(-38,22,76,14);ctx.fillRect(-24,-2,48,26); // hat
+    ctx.fillStyle=hue;ctx.fillRect(-38,32,76,5);
+    ctx.fillStyle='#e8e2d2';ctx.beginPath();ctx.ellipse(0,86,26,20,0,0,Math.PI);ctx.fill(); // beard
+  }
+  // glowing eyes (all but choir/admiral handled above still fine)
+  if(e.def.art!=='choir'){ctx.fillStyle='#fff';const ex=e.def.art==='serpent'?148:-16,ey=e.def.art==='serpent'?-62:e.def.art==='admiral'?48:-108;
+    ctx.beginPath();ctx.arc(ex,ey,7,0,TAU);ctx.arc(ex+30,ey,7,0,TAU);ctx.fill();
+    ctx.fillStyle='#c62b3b';ctx.beginPath();ctx.arc(ex-2,ey,3.4,0,TAU);ctx.arc(ex+28,ey,3.4,0,TAU);ctx.fill();}
+  ctx.restore();
+  if(e.hitT>0)e.hitT=Math.max(0,e.hitT-.03);
+}
+
+/* ---------------- cards ---------------- */
+function drawCard(x,y,w,h,c,opts){
+  opts=opts||{};const S=SUITS[c.suit];
+  ctx.save();ctx.translate(x,y);if(opts.rot)ctx.rotate(opts.rot);
+  if(opts.glow){ctx.shadowColor=S.glow;ctx.shadowBlur=34;}
+  // body
+  const bg=ctx.createLinearGradient(0,-h/2,0,h/2);
+  bg.addColorStop(0,'#fdf6e3');bg.addColorStop(1,'#e9dcc0');
+  rr(-w/2,-h/2,w,h,14);ctx.fillStyle=bg;ctx.fill();
+  ctx.shadowBlur=0;
+  ctx.lineWidth=opts.selected?5:3;ctx.strokeStyle=opts.selected?'#ffffff':S.dark;ctx.stroke();
+  // suit banner
+  rr(-w/2+6,-h/2+6,w-12,h*.30,10);ctx.fillStyle=S.col;ctx.fill();
+  ctx.fillStyle='rgba(0,0,0,.16)';rr(-w/2+6,-h/2+h*.24,w-12,h*.12,8);ctx.fill();
+  glyph(S.glyph,0,-h/2+h*.205,h*.21,'#ffffff');
+  // name
+  let nameSize=Math.max(13,w*.105);
+  ctx.font='800 '+nameSize+'px "Segoe UI",system-ui,sans-serif';
+  while(ctx.measureText(c.name).width>w-34&&nameSize>10){nameSize-=1;
+    ctx.font='800 '+nameSize+'px "Segoe UI",system-ui,sans-serif';}
+  txt(c.name,6,-h/2+h*.085,nameSize,'#1c2438','center','800');
+  // cost orb
+  ctx.beginPath();ctx.arc(-w/2+4,-h/2+4,w*.135,0,TAU);
+  ctx.fillStyle=opts.unaffordable?'#8a8f9c':'#2b6cff';ctx.fill();
+  ctx.lineWidth=3;ctx.strokeStyle='#dbe9ff';ctx.stroke();
+  txt(String(c.cost),-w/2+4,-h/2+5,w*.17,'#ffffff','center','900');
+  // rarity gem
+  ctx.fillStyle=c.rar==='rare'?'#ffd23f':c.rar==='uncommon'?'#2fd4ff':'#b9c2d4';
+  ctx.save();ctx.translate(w/2-14,-h/2+16);ctx.rotate(Math.PI/4);
+  ctx.fillRect(-6,-6,12,12);ctx.restore();
+  // big value
+  let big='',sub='';
+  if(c.dmg){big=String(c.dmg+(opts.bonusDmg||0))+(c.hits?'×'+c.hits:'');sub='DAMAGE';}
+  else if(c.block){big=String(c.block);sub='BLOCK';}
+  else if(c.burn){big=String(c.burn);sub='BURN';}
+  else if(c.strength){big='+'+c.strength;sub='KINDLING';}
+  else if(c.draw){big=String(c.draw);sub='DRAW';}
+  else if(c.heal){big=String(c.heal);sub='HEAL';}
+  else if(c.shards){big=String(c.shards);sub='SHARDS';}
+  else if(c.regen){big=String(c.regen);sub='REGEN';}
+  txt(big,0,-h*.02,w*.30,S.dark,'center','900');
+  txt(sub,0,h*.115,w*.085,'#5a6478','center','800');
+  // rules text
+  wrapText(c.text,0,h*.21,w-20,Math.max(11,w*.082),'#2a3248',w*.105);
+  // suit footer
+  txt(S.name+(c.exhaust?' · EXHAUST':''),0,h/2-14,w*.075,S.dark,'center','800');
+  if(opts.unaffordable){rr(-w/2,-h/2,w,h,14);ctx.fillStyle='rgba(20,26,44,.45)';ctx.fill();}
+  ctx.restore();
+}
+function drawCardBack(x,y,w,h,rot){
+  ctx.save();ctx.translate(x,y);ctx.rotate(rot||0);
+  rr(-w/2,-h/2,w,h,12);ctx.fillStyle='#1d2c52';ctx.fill();
+  ctx.lineWidth=3;ctx.strokeStyle='#ffd23f';ctx.stroke();
+  rr(-w/2+8,-h/2+8,w-16,h-16,9);ctx.strokeStyle='rgba(255,210,63,.55)';ctx.lineWidth=2;ctx.stroke();
+  glyph('swirl',0,-6,w*.5,'#ffd23f');
+  txt('GALE',0,h/2-18,11,'#ffd23f','center','800');
+  ctx.restore();
+}
+
+/* ---------------- HUD pieces ---------------- */
+function bar(x,y,w,h,frac,col,label){
+  rr(x,y,w,h,h/2);ctx.fillStyle='rgba(8,14,30,.78)';ctx.fill();
+  ctx.strokeStyle='rgba(255,255,255,.5)';ctx.lineWidth=1.5;ctx.stroke();
+  if(frac>0){rr(x+2,y+2,(w-4)*clamp(frac,0,1),h-4,(h-4)/2);ctx.fillStyle=col;ctx.fill();}
+  txt(label,x+w/2,y+h/2+1,h*.72,'#ffffff','center','800');
+}
+function chip(x,y,label,col){ctx.font='800 15px "Segoe UI",system-ui,sans-serif';
+  const w=ctx.measureText(label).width+22;
+  rr(x,y,w,26,13);ctx.fillStyle='rgba(8,14,30,.82)';ctx.fill();
+  ctx.strokeStyle=col;ctx.lineWidth=2;ctx.stroke();
+  txt(label,x+w/2,y+14,15,col,'center','800');return w;}
+function button(x,y,w,h,label,col,hot){
+  rr(x,y,w,h,14);ctx.fillStyle=col;ctx.fill();
+  ctx.lineWidth=hot?4:2;ctx.strokeStyle=hot?'#ffffff':'rgba(255,255,255,.65)';ctx.stroke();
+  txt(label,x+w/2,y+h/2+1,21,'#ffffff','center','900');}
+
+let mouse={x:0,y:0};
+function handLayout(){
+  const n=G.hand.length, out=[];
+  const spacing=n<=5?158:Math.min(158,760/Math.max(1,n-1));
+  const total=spacing*(n-1);
+  for(let i=0;i<n;i++){const t=n===1?0:(i/(n-1)-.5);
+    out.push({x:640-total/2+i*spacing,y:596+Math.abs(t)*30,rot:t*.15,w:144,h:198});}
+  return out;
+}
+function drawBattle(t){
+  drawScene(t,false);
+  const e=G.enemy;
+  // opponent's storm hand (face-down) + intent card
+  for(let i=0;i<4;i++)drawCardBack(1010+i*52,86,64,90,(i-1.5)*.09);
+  txt("STORM'S HAND",1088,150,13,'#cfe0ff','center','800');
+  drawEnemy(t);
+  // enemy plate
+  rr(700,86,330,86,16);ctx.fillStyle='rgba(8,14,30,.82)';ctx.fill();
+  ctx.strokeStyle=e.def.hue;ctx.lineWidth=2.5;ctx.stroke();
+  txt(e.name,865,110,e.def.boss?25:23,'#ffffff','center','900');
+  txt(e.def.sub,865,134,14,'#aFC4e8','center','600');
+  bar(716,146,298,20,e.hp/e.maxHp,'#ff4d6d','HP '+e.hp+' / '+e.maxHp+(e.block?'   Block '+e.block+']':''));
+  // intent bubble
+  const pulse=1+Math.sin(t*5)*.03;
+  ctx.save();ctx.translate(865,206);ctx.scale(pulse,pulse);
+  rr(-150,-22,300,44,22);ctx.fillStyle=e.charging||e.intent&&e.intent.k==='charge'?'#7a1020':'rgba(40,16,60,.92)';ctx.fill();
+  ctx.strokeStyle='#ffd23f';ctx.lineWidth=2.5;ctx.stroke();
+  txt('INTENT: '+intentText(e.intent),0,1,18,'#ffe95d','center','900');
+  ctx.restore();
+  // enemy status chips
+  let cx=700;
+  if(e.burn)cx+=chip(cx,234,'🔥 Burn '+e.burn,'#ff9a3d')+8;
+  if(e.soak)cx+=chip(cx,234,'💧 Soaked '+e.soak,'#2fd4ff')+8;
+  if(e.expose)cx+=chip(cx,234,'◎ Exposed '+e.expose,'#ffd23f')+8;
+  if(e.weak)cx+=chip(cx,234,'▼ Weak '+e.weak,'#c9a7ff')+8;
+  if(e.strength)cx+=chip(cx,234,'▲ Strength +'+e.strength,'#ff5d5d')+8;
+  // player plate
+  rr(28,86,300,86,16);ctx.fillStyle='rgba(8,14,30,.82)';ctx.fill();
+  ctx.strokeStyle='#ffd23f';ctx.lineWidth=2.5;ctx.stroke();
+  txt('THE KEEPER',178,110,23,'#ffffff','center','900');
+  txt('battle '+(G.battle+1)+' of '+ENEMIES.length+' · turn '+G.turn+' · score '+G.score,178,134,14,'#afc4e8','center','600');
+  bar(44,146,268,20,G.hp/G.maxHp,'#51d66b','HP '+G.hp+' / '+G.maxHp+(G.block?'   Block '+G.block+']':''));
+  let px=36,py=250;
+  const pchip=(label,col)=>{const w=chip(px,py,label,col);px+=w+8;
+    if(px>330){px=36;py+=34;}};
+  if(G.kindling)pchip('✦ Kindling '+G.kindling,'#ffb03a');
+  if(G.regen)pchip('✚ Regen '+G.regen,'#7dff8a');
+  if(G.shards)pchip('◇ Shards '+G.shards,'#ffd23f');
+  if(G.combo)pchip('COMBO ×'+G.combo+(G.combo%3===2?' — next EMPOWERED!':''),'#ffe95d');
+  // relics row
+  G.relics.forEach((id,i)=>{const r=RELICS.find(x=>x.id===id);
+    ctx.beginPath();ctx.arc(52+i*46,206,19,0,TAU);ctx.fillStyle='rgba(8,14,30,.85)';ctx.fill();
+    ctx.strokeStyle='#ffd23f';ctx.lineWidth=2;ctx.stroke();glyph(r.glyph,52+i*46,206,24,'#ffd23f');});
+  if(G.relics.length)txt('RELICS',52+(G.relics.length-1)*23,238,11,'#ffd23f','center','800');
+  // energy orbs
+  txt('ENERGY',92,540,14,'#ffe95d','center','900');
+  for(let i=0;i<Math.max(G.maxEnergy,G.energy);i++){
+    ctx.beginPath();ctx.arc(52+i*42,576,17,0,TAU);
+    ctx.fillStyle=i<G.energy?'#2b6cff':'rgba(30,42,74,.8)';ctx.fill();
+    ctx.lineWidth=2.5;ctx.strokeStyle=i<G.energy?'#dbe9ff':'#54658c';ctx.stroke();
+    if(i<G.energy)glyph('flame',52+i*42,576,20,'#ffffff');}
+  // piles
+  drawCardBack(70,664,56,78,-.06);txt('DRAW '+G.drawPile.length,70,714,13,'#cfe0ff','center','800');
+  drawCardBack(1210,664,56,78,.06);txt('DISCARD '+G.discard.length,1210,714,13,'#cfe0ff','center','800');
+  if(G.exhaustPile.length)txt('EXHAUST '+G.exhaustPile.length,1210,612,12,'#8fa3c8','center','700');
+  // log
+  rr(372,436,536,60,12);ctx.fillStyle='rgba(6,10,24,.72)';ctx.fill();
+  ctx.strokeStyle='rgba(160,190,240,.35)';ctx.lineWidth=1.5;ctx.stroke();
+  G.log.slice(-3).forEach((s,i)=>txt(s,640,452+i*19,15,i===2?'#ffffff':'#9db4dc','center','600'));
+  // end turn button
+  const hot=mouse.x>1086&&mouse.x<1252&&mouse.y>500&&mouse.y<556;
+  button(1086,500,166,56,'END TURN ▸',hot?'#c63b3b':'#93302e',hot);
+  txt('Space',1169,572,13,'#cfe0ff','center','700');
+  // hand
+  const lay=handLayout();
+  lay.forEach((p,i)=>{const c=CARD_BY_ID[G.hand[i]];
+    const sel=(i===G.sel||i===G.hover);
+    drawCard(p.x,sel?p.y-46:p.y,sel?162:p.w,sel?226:p.h,c,
+      {rot:sel?0:p.rot,selected:sel,glow:sel,unaffordable:c.cost>G.energy,bonusDmg:G.kindling});
+    txt(String(i+1),p.x,(sel?p.y-46:p.y)+(sel?128:116),15,'#ffe95d','center','900');});
+  // flying played card animation
+  for(const a of G.anim){if(a.kind!=='card')continue;
+    const k=clamp(a.t/a.dur,0,1), ease=1-Math.pow(1-k,3);
+    const x=lerp(640,622,ease), y=lerp(590,300,ease)-Math.sin(k*Math.PI)*40;
+    const sc=lerp(.8,1.55,Math.sin(Math.min(1,k*1.15)*Math.PI*.62));
+    drawCard(x,y,150*sc,210*sc,a.card,{rot:lerp(-.1,.06,ease),glow:true,bonusDmg:G.kindling});
+    if(a.empowered)txt('★ EMPOWERED ★',x,y-130*sc,26,'#ffe95d','center','900');
+    if(a.sameSuit)txt('RESONANCE!',x,y+128*sc,22,SUITS[a.card.suit].col,'center','900');}
+}
+function drawTitle(t){
+  drawScene(t,true);
+  // dim + title
+  ctx.fillStyle='rgba(4,8,20,.38)';ctx.fillRect(0,0,W,H);
+  txt('BEACONFALL',640,150,96,'#ffd23f','center','900');
+  txt('K E E P E R   v s   T H E   G A L E',640,212,26,'#cfe0ff','center','800');
+  wrapText('Six storm-spirits come for the last lighthouse. Your deck is oil, glass, brass and weather — '+
+    'chain suits for Resonance, empower every third card, read the storm\u2019s intent, and keep the light lit.',
+    640,254,880,20,'#e8f0ff',28);
+  // showcase cards
+  ['wildfire','rod','heart'].forEach((id,i)=>{
+    drawCard(430+i*210,462,164,228,CARD_BY_ID[id],{rot:(i-1)*.09,glow:true});});
+  const hot=mouse.x>520&&mouse.x<760&&mouse.y>592&&mouse.y<652;
+  button(520,592,240,60,'▶  LIGHT THE LAMP',hot?'#c63b3b':'#93302e',hot);
+  txt('click or press Enter · seed '+G.seed+' · H = how to play · N = mute',640,682,16,'#afc4e8','center','600');
+  let best=0;try{best=+localStorage.getItem('beaconfall-best')||0}catch(e){}
+  if(best)txt('best score '+best,640,60,17,'#ffe95d','center','800');
+}
+function drawDraft(t){
+  drawScene(t,true);
+  ctx.fillStyle='rgba(4,8,20,.55)';ctx.fillRect(0,0,W,H);
+  txt('THE STORM BREAKS… FOR NOW',640,92,44,'#ffd23f','center','900');
+  txt('Battle '+(G.battle+1)+' won · HP '+G.hp+'/'+G.maxHp+' · deck '+G.deck.length+' cards · score '+G.score,
+      640,136,19,'#cfe0ff','center','700');
+  txt('Draft 1 card into your deck — or rest by the lamp:',640,172,20,'#ffffff','center','700');
+  G.draftChoices.forEach((id,i)=>{
+    const x=300+i*250,hot=Math.abs(mouse.x-x)<95&&Math.abs(mouse.y-400)<140;
+    drawCard(x,hot?388:400,hot?188:176,hot?262:246,CARD_BY_ID[id],{glow:hot,selected:hot});
+    txt('press '+(i+1),x,548,15,'#ffe95d','center','800');});
+  const hotR=mouse.x>1010&&mouse.x<1190&&mouse.y>330&&mouse.y<470;
+  rr(1010,330,180,140,16);ctx.fillStyle=hotR?'rgba(30,70,44,.95)':'rgba(14,40,28,.92)';ctx.fill();
+  ctx.strokeStyle='#51d66b';ctx.lineWidth=hotR?4:2.5;ctx.stroke();
+  txt('REST',1100,372,30,'#7dff8a','center','900');
+  txt('heal 14 HP',1100,408,19,'#ffffff','center','700');
+  txt('press 4',1100,442,15,'#ffe95d','center','800');
+  txt('Next: '+ENEMIES[G.battle+1].name+' ('+ENEMIES[G.battle+1].hp+' HP)',640,620,20,'#ffb3c0','center','800');
+}
+function drawRelic(t){
+  drawScene(t,true);
+  ctx.fillStyle='rgba(4,8,20,.55)';ctx.fillRect(0,0,W,H);
+  txt('A RELIC WASHES ASHORE',640,120,46,'#ffd23f','center','900');
+  txt('Choose one. It works for the rest of the run.',640,168,20,'#cfe0ff','center','700');
+  G.relicChoices.forEach((id,i)=>{const r=RELICS.find(x=>x.id===id);
+    const x=430+i*420,hot=Math.abs(mouse.x-x)<170&&Math.abs(mouse.y-400)<130;
+    rr(x-170,270,340,260,20);ctx.fillStyle='rgba(10,18,40,.94)';ctx.fill();
+    ctx.strokeStyle=hot?'#ffffff':'#ffd23f';ctx.lineWidth=hot?4:2.5;ctx.stroke();
+    glyph(r.glyph,x,348,84,'#ffd23f');
+    txt(r.name,x,420,27,'#ffffff','center','900');
+    wrapText(r.text,x,458,300,18,'#cfe0ff',24);
+    txt('press '+(i+1),x,560,15,'#ffe95d','center','800');});
+}
+function drawEnd(t,won){
+  drawScene(t,won);
+  ctx.fillStyle=won?'rgba(30,24,4,.45)':'rgba(10,4,16,.62)';ctx.fillRect(0,0,W,H);
+  if(won){txt('☀ THE LIGHT HOLDS ☀',640,170,72,'#ffd23f','center','900');
+    wrapText('The Hollow Gale breaks against your lamp and scatters into gulls and sea-spray. '+
+      'Ships you will never see steer home by your light tonight.',640,250,820,21,'#e8f0ff',30);}
+  else{txt('THE LAMP GOES DARK',640,170,68,'#ff8fa3','center','900');
+    wrapText('The storm takes the tower, card by card. Somewhere below, the sea keeps the score — '+
+      'and the next keeper is already climbing the stairs.',640,250,820,21,'#e8f0ff',30);}
+  const rows=[['Final score',G.score],['Battles won',won?ENEMIES.length:G.battle],
+    ['Cards played',G.stats.played],['Damage dealt',G.stats.dealt],
+    ['Damage taken',G.stats.taken],['Best combo','×'+G.stats.bestCombo],
+    ['Deck size',G.deck.length],['Relics',G.relics.length]];
+  rows.forEach((r,i)=>{const x=430+(i%2)*420,y=356+Math.floor(i/2)*44;
+    txt(r[0],x-150,y,19,'#afc4e8','left','600');
+    txt(String(r[1]),x+150,y,21,'#ffffff','right','900');});
+  const hot=mouse.x>510&&mouse.x<770&&mouse.y>560&&mouse.y<620;
+  button(510,560,260,60,'↻  NEW RUN (R)',hot?'#c63b3b':'#93302e',hot);
+  txt('seed '+G.seed+' · add ?seed=N to the address for a different storm',640,656,15,'#afc4e8','center','600');
+}
+function drawHelp(){
+  ctx.fillStyle='rgba(4,8,20,.86)';ctx.fillRect(0,0,W,H);
+  rr(240,60,800,600,22);ctx.fillStyle='rgba(12,22,48,.97)';ctx.fill();
+  ctx.strokeStyle='#ffd23f';ctx.lineWidth=3;ctx.stroke();
+  txt('HOW TO KEEP THE LIGHT',640,112,38,'#ffd23f','center','900');
+  const lines=[
+    'Play cards with Energy (blue orbs). Click a card, or press 1–7.',
+    'Space / END TURN: the storm acts on its shown INTENT. Plan around it!',
+    '',
+    'SUITS — EMBER burns · TIDE blocks & soaks · GALE strikes & sparks · BRASS endures.',
+    'RESONANCE: the 2nd card of the same suit in a turn gains a bonus.',
+    'COMBO: every 3rd card you play in a turn is EMPOWERED (+50%).',
+    '',
+    'Burn ticks each enemy turn · Soaked feeds Lightning Rod · Exposed = +50% damage taken',
+    'Weak = deals 25% less · Block absorbs damage, then fades at your next turn.',
+    '',
+    'Win a battle → draft 1 of 3 cards (or rest +14 HP). Relics wash ashore every other battle.',
+    'Six battles. The last one is the Hollow Gale. Good luck, keeper.',
+    '',
+    'Keys: 1–7 play · ←/→ select · Enter play selected · Space end turn',
+    'H help · P pause · N mute · R new run'];
+  lines.forEach((s,i)=>txt(s,640,162+i*30,19,s.startsWith('SUITS')||s.startsWith('RESONANCE')||s.startsWith('COMBO')?'#ffe95d':'#e8f0ff','center','600'));
+  txt('press H or click to close',640,632,16,'#afc4e8','center','700');
+}
+
+/* ---------------- main loop ---------------- */
+let lastTs=0;
+function frame(ts){
+  requestAnimationFrame(frame);
+  const dt=Math.min(.05,(ts-lastTs)/1000||0); lastTs=ts;
+  if(G.paused){drawPaused();return}
+  G.time+=dt; const t=G.time;
+  ctx.save();
+  if(G.shake>0){ctx.translate((Math.random()-.5)*G.shake,(Math.random()-.5)*G.shake);
+    G.shake=Math.max(0,G.shake-dt*46);}
+  if(G.screen==='title')drawTitle(t);
+  else if(G.screen==='battle')drawBattle(t);
+  else if(G.screen==='draft')drawDraft(t);
+  else if(G.screen==='relic')drawRelic(t);
+  else if(G.screen==='win')drawEnd(t,true);
+  else if(G.screen==='loss')drawEnd(t,false);
+  // particles + floaters
+  for(const p of G.parts){p.t+=dt;p.x+=p.vx*dt;p.y+=p.vy*dt;p.vy+=340*dt;
+    ctx.globalAlpha=clamp(1-p.t/p.dur,0,1);ctx.fillStyle=p.col;
+    ctx.beginPath();ctx.arc(p.x,p.y,p.r,0,TAU);ctx.fill();}
+  ctx.globalAlpha=1; G.parts=G.parts.filter(p=>p.t<p.dur);
+  for(const f of G.floaters){f.t+=dt;const k=f.t/f.dur;
+    ctx.globalAlpha=clamp(1-k*k,0,1);
+    ctx.font='900 '+f.size+'px "Segoe UI",system-ui,sans-serif';
+    ctx.textAlign='center';ctx.textBaseline='middle';
+    ctx.lineWidth=6;ctx.strokeStyle='rgba(6,10,24,.85)';
+    const yy=f.y-k*72; ctx.strokeText(f.text,f.x,yy);ctx.fillStyle=f.col;ctx.fillText(f.text,f.x,yy);}
+  ctx.globalAlpha=1; G.floaters=G.floaters.filter(f=>f.t<f.dur);
+  for(const a of G.anim)a.t+=dt;
+  G.anim=G.anim.filter(a=>a.t<a.dur);
+  if(G.flash>0){ctx.fillStyle='rgba(255,40,40,'+(G.flash*.22)+')';ctx.fillRect(-20,-20,W+40,H+40);
+    G.flash=Math.max(0,G.flash-dt*2.4);}
+  if(G.help)drawHelp();
+  ctx.restore();
+}
+function drawPaused(){ctx.fillStyle='rgba(4,8,20,.7)';ctx.fillRect(0,0,W,H);
+  txt('❚❚ PAUSED',640,340,54,'#ffffff','center','900');
+  txt('press P to resume',640,396,20,'#afc4e8','center','600');}
+
+/* ---------------- input ---------------- */
+function toGame(ev){const r=cv.getBoundingClientRect();
+  return{x:(ev.clientX-r.left)*W/r.width,y:(ev.clientY-r.top)*H/r.height};}
+cv.addEventListener('mousemove',ev=>{mouse=toGame(ev);
+  if(G.screen==='battle'){G.hover=-1;const lay=handLayout();
+    for(let i=lay.length-1;i>=0;i--){const p=lay[i];
+      if(Math.abs(mouse.x-p.x)<p.w/2&&Math.abs(mouse.y-p.y)<p.h/2+30){G.hover=i;G.sel=i;break}}}});
+cv.addEventListener('click',ev=>{audio();mouse=toGame(ev);
+  if(G.help){G.help=false;return}
+  if(G.paused){G.paused=false;return}
+  if(G.screen==='title'){startBattle(0);SFX.draft();return}
+  if(G.screen==='win'||G.screen==='loss'){newRun((SEED0+ri(1,99999))>>>0);startBattle(0);return}
+  if(G.screen==='draft'){
+    if(mouse.x>1010&&mouse.x<1190&&mouse.y>330&&mouse.y<470){chooseDraft(3);return}
+    for(let i=0;i<3;i++){const x=300+i*250;
+      if(Math.abs(mouse.x-x)<95&&Math.abs(mouse.y-400)<140){chooseDraft(i);return}} return}
+  if(G.screen==='relic'){for(let i=0;i<G.relicChoices.length;i++){const x=430+i*420;
+      if(Math.abs(mouse.x-x)<170&&Math.abs(mouse.y-400)<130){chooseRelic(i);return}} return}
+  if(G.screen==='battle'){
+    if(mouse.x>1086&&mouse.x<1252&&mouse.y>500&&mouse.y<556){endTurn();return}
+    const lay=handLayout();
+    for(let i=lay.length-1;i>=0;i--){const p=lay[i];
+      if(Math.abs(mouse.x-p.x)<p.w/2&&Math.abs(mouse.y-p.y)<p.h/2+30){playCard(i);return}} }
+});
+window.addEventListener('keydown',ev=>{
+  const k=ev.key.toLowerCase(); audio();
+  if(k==='n'){muted=!muted;log(muted?'Sound off.':'Sound on.');return}
+  if(k==='h'){G.help=!G.help;return}
+  if(k==='p'){G.paused=!G.paused;return}
+  if(G.help||G.paused)return;
+  if(k==='r'){newRun((SEED0+ri(1,99999))>>>0);startBattle(0);return}
+  if(G.screen==='title'&&(k==='enter'||k===' ')){ev.preventDefault();startBattle(0);SFX.draft();return}
+  if((G.screen==='win'||G.screen==='loss')&&k==='enter'){newRun((SEED0+ri(1,99999))>>>0);startBattle(0);return}
+  if(G.screen==='draft'&&['1','2','3','4'].includes(k)){chooseDraft(+k-1);return}
+  if(G.screen==='relic'&&['1','2'].includes(k)){chooseRelic(+k-1);return}
+  if(G.screen!=='battle')return;
+  if(k===' '||k==='e'){ev.preventDefault();endTurn();return}
+  if(k>='1'&&k<='7'){playCard(+k-1);return}
+  if(k==='arrowleft'){G.sel=Math.max(0,G.sel-1);ev.preventDefault();}
+  if(k==='arrowright'){G.sel=Math.min(G.hand.length-1,G.sel+1);ev.preventDefault();}
+  if(k==='enter')playCard(G.sel);
+});
+
+/* ---------------- screenshot staging (?shot=…) ----------------
+   Real game states, arranged deterministically for the cover shots. */
+function stageShot(){
+  if(!SHOT)return;
+  if(SHOT==='title'){G.screen='title';return}
+  if(SHOT==='draft'){startBattle(1);G.enemy.hp=0;G.enemy.dead=true;
+    G.hp=58;G.score=640;G.deck.push('pyre','rod');checkBattleEnd(true);return}
+  if(SHOT==='win'){startBattle(5);G.score=2380;G.hp=41;G.deck.push('pyre','rod','heart','cyclone');
+    G.relics=['prism','charts','bell'];G.stats={played:47,dealt:512,taken:96,bestCombo:6};
+    gameOver(true);return}
+  if(SHOT==='loss'){startBattle(3);G.score=910;G.battle=3;G.hp=0;
+    G.stats={played:29,dealt:301,taken:88,bestCombo:5};gameOver(false);return}
+  if(SHOT==='boss'||SHOT==='battle'){
+    startBattle(SHOT==='boss'?5:2);
+    // a rich mid-battle: statuses up, combo hot, big card flying
+    G.hp=SHOT==='boss'?52:61; G.block=11; G.kindling=2; G.shards=3; G.regen=2;
+    G.energy=2; G.combo=2; G.score=SHOT==='boss'?1740:820; G.turn=SHOT==='boss'?4:3;
+    G.relics=['prism','charts'];
+    const e=G.enemy; e.hp=SHOT==='boss'?86:34; e.burn=5; e.soak=3; e.expose=1; e.weak=1;
+    e.intent=SHOT==='boss'?{k:'charge',n:30}:{k:'multi',n:4,h:3};
+    G.hand=['backdraft','seawall','gust','siren','kite'];
+    G.discard=['oil','bucket','flare']; G.drawPile=G.deck.slice(0,7);
+    G.suitsThisTurn={ember:1};
+    const c=CARD_BY_ID['backdraft'];
+    G.anim.push({kind:'card',card:c,t:33,dur:60,empowered:true,sameSuit:true});
+    floater(948,338,'-24','#ffd23f',60);
+    floater(806,392,'🔥 Burn 5','#ff9a3d',28);
+    floater(988,392,'◎ EXPOSED','#ffd23f',24);
+    burst(888,300,34,'#ffb03a'); burst(888,300,18,'#2fd4ff');
+    G.log=['Drowned Choir intends: Attacks 4 × 3 hits','Lamp Oil! 🔥 Burn applied.',
+           '★ EMPOWERED Backdraft — RESONANCE!'];
+    if(SHOT==='boss')G.log=['THE HOLLOW GALE is CHARGING…','Signal Pyre! Burn 6.',
+           '★ EMPOWERED Backdraft — RESONANCE!'];
+    G.sel=4;
+    // freeze fx mid-flight for a crisp cover
+    G.floaters.forEach(f=>f.t=.18); G.parts.forEach(p=>p.t=.1);
+  }
+}
+newRun(SEED0);
+stageShot();
+cv.focus();
+requestAnimationFrame(frame);
+window.__beaconfall={get G(){return G},playCard,endTurn,startBattle,chooseDraft,chooseRelic,newRun,CARDS,ENEMIES};
+</script>
+</body>
+</html>
